@@ -294,6 +294,8 @@ fn row_is(r: &roses_game::online_menu::Row, label: &str) -> bool {
         Row::Deck { name, .. } => name.eq_ignore_ascii_case(label),
         // A seat by its letter or who sits there ("select:E").
         Row::Seat { seat, name, .. } => seat.eq_ignore_ascii_case(label) || name.eq_ignore_ascii_case(label),
+        // A bracket match by either player's name.
+        Row::Match { left, right, .. } => left.eq_ignore_ascii_case(label) || right.eq_ignore_ascii_case(label),
         // A live duel by either player's name ("select:Joey").
         Row::Live { title, .. } => title.eq_ignore_ascii_case(label) || title.split([' ', '+']).chain(title.split(" vs ")).any(|n| n.eq_ignore_ascii_case(label)),
     }

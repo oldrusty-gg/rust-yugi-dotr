@@ -378,7 +378,7 @@ impl LobbyClient {
             LobbyEvent::AccountStatus { status } => self.account_status = Some(status.clone()),
             LobbyEvent::EmailFailed { problem } => self.note = Some(problem.to_string()),
             LobbyEvent::EmailCodeSent | LobbyEvent::ResetCodeSent | LobbyEvent::PasswordReset => {}
-            LobbyEvent::Tournaments { now, tournaments } => {
+            LobbyEvent::Tournaments { now, tournaments, .. } => {
                 self.clock_offset = now - unix_now();
                 self.tournament_list = Some(tournaments.clone());
                 // A prompt for a tournament that is over is stale.

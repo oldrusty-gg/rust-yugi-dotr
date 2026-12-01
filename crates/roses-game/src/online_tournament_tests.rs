@@ -80,6 +80,7 @@ fn all_in_font(v: &View) {
         Row::Button(t) => vec![t.clone()],
         Row::Choice(a, b) | Row::Field(a, b) => vec![a.clone(), b.clone()],
         Row::Player(n, _) => vec![n.clone()],
+        Row::Match { left, right, tag, .. } => vec![left.clone(), right.clone(), tag.clone()],
         _ => vec![],
     });
     for line in v.info.iter().cloned().chain(rows) {
@@ -98,7 +99,7 @@ fn the_list_shows_the_quick_tournament_first_and_start_times_in_local_time() {
     let now = friends::unix_now();
     let starts = now + 3 * 86_400;
     server
-        .send(&LobbyEvent::Tournaments { now, tournaments: vec![tournament(7, true, 0, 2, None), tournament(5, false, starts, 9, None)] })
+        .send(&LobbyEvent::Tournaments { now, tournaments: vec![tournament(7, true, 0, 2, None), tournament(5, false, starts, 9, None)], titles: 0, quick_titles: 0 })
         .unwrap();
     m.update();
     let v = m.view();
@@ -122,7 +123,7 @@ fn the_list_shows_the_quick_tournament_first_and_start_times_in_local_time() {
     assert!(sent(&mut server).contains(&LobbyRequest::JoinTournament { id: 5 }));
     // Signed up, inside the check-in hour: CHECK IN and LEAVE.
     let soon = now + 45 * 60;
-    server.send(&LobbyEvent::Tournaments { now, tournaments: vec![tournament(5, false, soon, 10, Some(EntryStatus::SignedUp))] }).unwrap();
+    server.send(&LobbyEvent::Tournaments { now, tournaments: vec![tournament(5, false, soon, 10, Some(EntryStatus::SignedUp))], titles: 0, quick_titles: 0 }).unwrap();
     m.update();
     let rows = m.view().rows;
     assert!(rows.contains(&Row::Button("CHECK IN".into())) && rows.contains(&Row::Button("LEAVE".into())), "{rows:?}");
@@ -134,7 +135,7 @@ fn the_preview_bracket_carries_its_banner() {
     let (mut m, mut server) = menu("bracket");
     let now = friends::unix_now();
     let t = tournament(5, false, now + 86_400, 3, Some(EntryStatus::SignedUp));
-    server.send(&LobbyEvent::Tournaments { now, tournaments: vec![t.clone()] }).unwrap();
+    server.send(&LobbyEvent::Tournaments { now, tournaments: vec![t.clone()], titles: 0, quick_titles: 0 }).unwrap();
     m.update();
     m.go(Screen::Tournament { id: 5 });
     select(&mut m, button("BRACKET"));
@@ -152,11 +153,20 @@ fn the_preview_bracket_carries_its_banner() {
     m.update();
     let v = m.view();
     assert_eq!(v.heading, "BRACKET");
-    let text = v.info[1..].join(" ");
+    let text = v.info[1..v.info.len() - 1].join(" ");
     assert_eq!(text, PREVIEW_BANNER, "{:?}", v.info);
-    assert!(v.rows.contains(&Row::Choice("R1 Yugi v Bye".into(), String::new())));
-    assert!(v.rows.contains(&Row::Choice("R1 Joey v Mai".into(), String::new())));
+    assert_eq!(v.info.last().unwrap(), "< Round 1 of 2: 2 matches >");
+    let mt = |l: &str, r: &str| Row::Match { left: l.into(), right: r.into(), winner: None, tag: String::new() };
+    assert_eq!(v.rows, vec![mt("Yugi", "Bye"), mt("Joey", "Mai"), Row::Button("BACK".into())]);
     all_in_font(&v);
+    // Right: the final; Left again: round 1; no round before it.
+    m.press(Key::Right);
+    assert_eq!(m.view().rows[0], Row::Match { left: "?".into(), right: "?".into(), winner: None, tag: String::new() });
+    assert_eq!(m.view().info.last().unwrap(), "< Round 2 of 2: the final >");
+    m.press(Key::Right);
+    assert_eq!(m.sfx.last(), Some(&SFX_BUZZER));
+    m.press(Key::Left);
+    assert_eq!(m.view().rows.len(), 3);
     m.press(Key::Circle);
     assert_eq!(m.screen, Screen::Tournament { id: 5 });
 }
@@ -259,4 +269,44 @@ fn the_create_form_steps_its_start_and_cap_and_checks_the_name() {
     let req = sent(&mut server);
     assert!(req.iter().any(|r| matches!(r, LobbyRequest::CreateTournament { name, cap: 32, .. } if name == "Duel Night")), "{req:?}");
     all_in_font(&m.view());
+}
+
+/// A 128-player drawn bracket: one round at a time, opened on the round
+/// being played, the winners bright and walkovers / byes tagged; every
+/// line fits (12-letter names).
+#[test]
+fn a_128_player_bracket_shows_one_round_at_a_time() {
+    let (mut m, mut server) = menu("big");
+    let now = friends::unix_now();
+    let mut t = tournament(9, false, now - 600, 128, Some(EntryStatus::InBracket));
+    t.state = TournamentState::Running;
+    server.send(&LobbyEvent::Tournaments { now, tournaments: vec![t.clone()], titles: 0, quick_titles: 0 }).unwrap();
+    m.update();
+    m.go(Screen::Tournament { id: 9 });
+    select(&mut m, button("BRACKET"));
+    m.press(Key::Cross);
+    let _ = sent(&mut server);
+    let p = |i: usize| BracketSide::Player { name: format!("Duelist{i:05}"), seed: i as u16 };
+    let mut rounds = Vec::new();
+    let first: Vec<BracketGame> = (0..64)
+        .map(|i| BracketGame { sides: [p(i + 1), p(128 - i)], winner: Some(0), how: Some(if i % 3 == 0 { WinHow::Walkover } else { WinHow::Played }), state: GameState::Done })
+        .collect();
+    rounds.push(first);
+    rounds.push((0..32).map(|i| BracketGame { sides: [p(i + 1), p(64 - i)], winner: None, how: None, state: if i == 0 { GameState::Playing } else { GameState::Ready } }).collect());
+    for n in [16, 8, 4, 2, 1] {
+        rounds.push((0..n).map(|_| BracketGame { sides: [BracketSide::Tbd, BracketSide::Tbd], winner: None, how: None, state: GameState::Waiting }).collect());
+    }
+    server.send(&LobbyEvent::TournamentBracket { now, bracket: BracketView { tournament: t, preview: false, size: 128, rounds } }).unwrap();
+    m.update();
+    let v = m.view();
+    assert_eq!(v.info.last().unwrap(), "< Round 2 of 7: 32 matches >", "{:?}", v.info);
+    assert_eq!(v.rows.len(), 33);
+    assert_eq!(v.rows[0], Row::Match { left: "Duelist00001".into(), right: "Duelist00064".into(), winner: None, tag: "PLAY".into() });
+    all_in_font(&v);
+    m.press(Key::Left);
+    let v = m.view();
+    assert_eq!(v.rows.len(), 65);
+    assert_eq!(v.rows[0], Row::Match { left: "Duelist00001".into(), right: "Duelist00128".into(), winner: Some(0), tag: "W/O".into() });
+    assert_eq!(v.rows[1], Row::Match { left: "Duelist00002".into(), right: "Duelist00127".into(), winner: Some(0), tag: String::new() });
+    all_in_font(&v);
 }

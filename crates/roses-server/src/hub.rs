@@ -2114,6 +2114,12 @@ impl Hub {
             | LobbyRequest::DismissEmailPrompt
             | LobbyRequest::RequestPasswordReset { .. }
             | LobbyRequest::ResetPassword { .. }) => self.email_request(id, user, r, now),
+            // The launcher's Tournaments page reads the list and a bracket
+            // on an account-only connection (read-only; nothing else of the
+            // lobby).
+            r @ (LobbyRequest::ListTournaments | LobbyRequest::TournamentBracket { .. }) if self.account_conn(id) => {
+                self.account_tournament_request(id, user.as_ref(), r, now)
+            }
             // An account-only connection has no lobby.
             _ if self.account_conn(id) => {}
             r @ (LobbyRequest::ListMatches | LobbyRequest::Watch { .. } | LobbyRequest::AllowSpectators { .. }) => match user {

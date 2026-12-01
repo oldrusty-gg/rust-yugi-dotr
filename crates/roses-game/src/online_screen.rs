@@ -211,6 +211,19 @@ impl OnlineScreen {
                         self.line(&mut c, t, x + w - 0x70, y + 3, 0x68, true);
                     }
                 }
+                Row::Match { left, right, winner, tag } => {
+                    // TOURNAMENTS: "left v right" in two name columns (a
+                    // 12-letter name fits each), the tag at the right; the
+                    // side that went through bright, the other dim.
+                    let dim = |side: u8| match winner {
+                        Some(w) => *w != side,
+                        None => !selected,
+                    };
+                    self.line(&mut c, left, x + 8, y + 3, 0x84, dim(0));
+                    self.line(&mut c, "v", x + 0x94, y + 3, 0x0C, true);
+                    self.line(&mut c, right, x + 0xA8, y + 3, 0x80, dim(1));
+                    self.line(&mut c, tag, x + w - 0x40, y + 3, 0x3C, !selected);
+                }
                 Row::Live { title, round, watching } => {
                     self.line(&mut c, title, x + 8, y + 3, 0xB0, !selected);
                     self.line(&mut c, &format!("Round {round}"), x + w - 0xB0, y + 3, 0x58, true);

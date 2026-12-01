@@ -643,7 +643,18 @@ pub enum LobbyEvent {
     // ---- tournaments (answers to the tournament requests only) ----------
     /// The tournaments (`now`: the server's Unix time, so a client with a
     /// wrong clock still counts down right). Sent again on every change.
-    Tournaments { now: i64, tournaments: Vec<TournamentInfo> },
+    /// `titles` / `quick_titles`: the asking player's own badge counts,
+    /// filled in only for an account-only connection (the launcher's
+    /// Tournaments and Profile pages; game clients read them from the
+    /// player list), left out when 0 and by older servers.
+    Tournaments {
+        now: i64,
+        tournaments: Vec<TournamentInfo>,
+        #[serde(default, skip_serializing_if = "is_zero")]
+        titles: u16,
+        #[serde(default, skip_serializing_if = "is_zero")]
+        quick_titles: u16,
+    },
     /// The bracket asked for (a preview before the draw).
     TournamentBracket { now: i64, bracket: BracketView },
     /// This player's tournament match is ready: say ready within

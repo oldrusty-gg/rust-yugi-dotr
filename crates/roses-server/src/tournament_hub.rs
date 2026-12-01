@@ -352,7 +352,38 @@ impl Hub {
     fn send_list(&mut self, id: ConnId, viewer: Option<&str>, now: u64) {
         let wall = self.wall();
         let tournaments = self.tournaments().into_iter().map(|t| t.info(viewer)).collect();
-        self.lobby_send(id, LobbyEvent::Tournaments { now: wall, tournaments }, now);
+        self.lobby_send(id, LobbyEvent::Tournaments { now: wall, tournaments, titles: 0, quick_titles: 0 }, now);
+    }
+
+    /// The launcher's Tournaments and Profile pages (an account-only
+    /// connection, signed in or not): the list with the asking player's own
+    /// badge counts, and a bracket. Read-only: the connection is not
+    /// subscribed to changes and can join nothing (sign-up stays in the game).
+    pub(super) fn account_tournament_request(&mut self, id: ConnId, user: Option<&SignedIn>, request: LobbyRequest, now: u64) {
+        self.tournaments_loaded();
+        let wall = self.wall();
+        let me = user.map(|u| u.name.clone());
+        match request {
+            LobbyRequest::ListTournaments => {
+                let (titles, quick_titles) = match &me {
+                    Some(name) => self.accounts.badges_of(name).unwrap_or_else(|e| {
+                        self.log(&format!("account database error: {e}"));
+                        (0, 0)
+                    }),
+                    None => (0, 0),
+                };
+                let tournaments = self.tournaments().into_iter().map(|t| t.info(me.as_deref())).collect();
+                self.lobby_send(id, LobbyEvent::Tournaments { now: wall, tournaments, titles, quick_titles }, now);
+            }
+            LobbyRequest::TournamentBracket { id: tid } => match self.tourn.list.get(&tid) {
+                Some(t) => {
+                    let bracket = t.view(me.as_deref());
+                    self.lobby_send(id, LobbyEvent::TournamentBracket { now: wall, bracket }, now);
+                }
+                None => self.tournament_problem(id, LobbyProblem::NoSuchTournament, now),
+            },
+            _ => {}
+        }
     }
 
     /// Load the stored tournaments once (live duels are gone after a

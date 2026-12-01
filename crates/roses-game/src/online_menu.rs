@@ -43,7 +43,7 @@
 
 use roses_net::friends::{self, LobbyClient, LobbyConn, MatchReady, MultiMatchReady, OnlineConfig, SavedSession, WatchReady};
 use roses_net::lobby::{
-    check_password, check_tournament_name, check_username, normalize_code, BracketSide, BracketView, ComputerDeck, EntryStatus,
+    check_password, check_tournament_name, check_username, normalize_code, BracketGame, BracketSide, BracketView, ComputerDeck, EntryStatus,
     GameState, LiveMatch, LobbyEvent, LobbyRequest, MapChoice, MatchResult, PlayerEntry, PlayerState, RoomInfo, RoomMode,
     RoomSettings, TournamentInfo, TournamentState, WinHow, CHECK_IN_OPENS_SECS, DRAW_SECS, PREVIEW_BANNER, ROOM_CODE_LEN,
     ROOM_LP_CHOICES, ROOM_TURN_CHOICES, TOURNAMENT_NAME_MAX,
@@ -248,6 +248,10 @@ pub enum Row {
     /// sits there (a name, COMPUTER or OPEN), its team in 2v2 and whether
     /// it is this player's.
     Seat { seat: String, name: String, team: Option<String>, you: bool },
+    /// TOURNAMENTS: a bracket match of the round shown: both sides (a
+    /// name, "Bye" or "?"), the side that went through (drawn bright, the
+    /// other dim) and a short tag (W/O, BYE, PLAY, READY or none).
+    Match { left: String, right: String, winner: Option<u8>, tag: String },
 }
 
 /// A deck's row.
@@ -451,6 +455,9 @@ pub struct OnlineMenu {
     pub tournament_name: String,
     pub create_start: i64,
     pub create_cap: u16,
+    /// TOURNAMENTS: the bracket's round shown (Left / Right; none: the
+    /// round being played, [`current_round`]).
+    pub bracket_round: Option<usize>,
 }
 
 /// The caps the create form steps through.
@@ -501,6 +508,40 @@ fn side_name(s: &BracketSide) -> String {
         BracketSide::Bye => "Bye".into(),
         BracketSide::Tbd => "?".into(),
     }
+}
+
+/// The round a bracket opens on: the first with a match both players are
+/// known for and not decided (the one being played), else the first with
+/// anything undecided, else the final.
+pub fn current_round(v: &BracketView) -> usize {
+    let open = |g: &BracketGame| g.winner.is_none() && g.sides.iter().all(|s| matches!(s, BracketSide::Player { .. }));
+    v.rounds
+        .iter()
+        .position(|r| r.iter().any(open))
+        .or_else(|| v.rounds.iter().position(|r| r.iter().any(|g| g.winner.is_none())))
+        .unwrap_or(v.rounds.len().saturating_sub(1))
+}
+
+/// The bracket screen's round line: "< Round 1 of 7: 64 matches >".
+pub fn round_line(round: usize, rounds: usize, matches: usize) -> String {
+    if round + 1 == rounds {
+        format!("< Round {} of {rounds}: the final >", round + 1)
+    } else {
+        format!("< Round {} of {rounds}: {matches} matches >", round + 1)
+    }
+}
+
+/// A bracket match as a row of its round.
+fn match_row(g: &BracketGame) -> Row {
+    let tag = match (g.winner, g.how, g.state) {
+        (Some(_), Some(WinHow::Bye), _) => "BYE",
+        (Some(_), Some(WinHow::Played) | None, _) => "",
+        (Some(_), Some(_), _) => "W/O",
+        (None, _, GameState::Playing) => "PLAY",
+        (None, _, GameState::Ready) => "READY",
+        (None, ..) => "",
+    };
+    Row::Match { left: side_name(&g.sides[0]), right: side_name(&g.sides[1]), winner: g.winner, tag: tag.into() }
 }
 
 /// "< VALUE >" for a setting row.
@@ -647,6 +688,7 @@ impl OnlineMenu {
             tournament_name: String::new(),
             create_start: 0,
             create_cap: 16,
+            bracket_round: None,
         };
         if menu.saved_session().is_some() {
             menu.act(Action::Connect);
@@ -1150,22 +1192,11 @@ impl OnlineMenu {
             }
             Screen::Bracket { .. } => {
                 let mut rows: Vec<(Row, Action)> = Vec::new();
+                // One round at a time (Left / Right): a 128-player bracket
+                // is 64 matches in its first round alone.
                 if let Some(v) = self.bracket_view() {
-                    for (r, games) in v.rounds.iter().enumerate() {
-                        for g in games {
-                            let label = format!("R{} {} v {}", r + 1, side_name(&g.sides[0]), side_name(&g.sides[1]));
-                            let value = match (g.winner, g.state) {
-                                (Some(w), _) => match g.how {
-                                    Some(WinHow::Bye) => format!("{} (BYE)", side_name(&g.sides[usize::from(w)])),
-                                    Some(WinHow::Played) | None => side_name(&g.sides[usize::from(w)]),
-                                    Some(_) => format!("{} (W/O)", side_name(&g.sides[usize::from(w)])),
-                                },
-                                (None, GameState::Playing) => "PLAYING".into(),
-                                (None, GameState::Ready) => "READY".into(),
-                                (None, _) => String::new(),
-                            };
-                            rows.push((Row::Choice(label, value), Action::Back));
-                        }
+                    if let Some(games) = v.rounds.get(self.shown_round(v)) {
+                        rows.extend(games.iter().map(|g| (match_row(g), Action::Back)));
                     }
                 }
                 rows.push(b("BACK", Action::Back));
@@ -1205,6 +1236,11 @@ impl OnlineMenu {
 
     pub fn tournament(&self, id: u64) -> Option<TournamentInfo> {
         self.tournament_list().iter().find(|t| t.id == id).cloned()
+    }
+
+    /// The bracket's round on screen.
+    pub fn shown_round(&self, v: &BracketView) -> usize {
+        self.bracket_round.unwrap_or_else(|| current_round(v)).min(v.rounds.len().saturating_sub(1))
     }
 
     /// The bracket of the tournament on screen.
@@ -1322,6 +1358,20 @@ impl OnlineMenu {
         // TOURNAMENTS: Left / Right change the create form's start and cap.
         if let (Some((_, a @ (Action::CreateStart | Action::CreateCap))), Key::Left | Key::Right) = (rows.get(self.cursor), key) {
             self.step_create(*a, if key == Key::Left { -1 } else { 1 });
+            return;
+        }
+        // TOURNAMENTS: Left / Right show the bracket's other rounds.
+        if let (Screen::Bracket { .. }, Key::Left | Key::Right) = (&self.screen, key) {
+            let Some((shown, rounds)) = self.bracket_view().map(|v| (self.shown_round(v), v.rounds.len())) else { return };
+            let next = if key == Key::Left { shown.checked_sub(1) } else { Some(shown + 1).filter(|&r| r < rounds) };
+            match next {
+                Some(r) => {
+                    self.bracket_round = Some(r);
+                    self.cursor = 0;
+                    self.sfx.push(SFX_CURSOR);
+                }
+                None => self.sfx.push(SFX_BUZZER),
+            }
             return;
         }
         // ALLOW WATCHING: Left / Right turn it on or off.
@@ -1856,6 +1906,7 @@ impl OnlineMenu {
                 let Screen::Tournament { id } = self.screen else { return };
                 ok(self);
                 self.lobby_send(LobbyRequest::TournamentBracket { id });
+                self.bracket_round = None;
                 self.go(Screen::Bracket { id });
             }
             Action::NewTournament => {
@@ -2517,9 +2568,15 @@ impl OnlineMenu {
             TournamentState::Drawn => "Drawn: matches begin at the start.".into(),
             TournamentState::Running => "Playing now.".into(),
             TournamentState::Finished => t.champion.as_ref().map_or("Finished.".into(), |c| format!("Champion: {c}")),
-            TournamentState::Cancelled => t.note.clone().map_or("Cancelled.".into(), |n| format!("Cancelled: {n}")),
+            // The server's note already says "cancelled ..." (by its creator,
+            // by the admin, at the draw with too few checked in).
+            TournamentState::Cancelled => match t.note.as_deref() {
+                Some(n) if n.starts_with("cancelled") => format!("C{}.", &n[1..]),
+                Some(n) => format!("Cancelled: {n}."),
+                None => "Cancelled.".into(),
+            },
         };
-        info.push(cut(&state));
+        info.extend(wrap(&state));
         info.push(cut(&format!("{}/{} signed up, {} checked in", t.entrants, t.cap, t.checked_in)));
         let you = match t.you {
             None => "You have not joined.",
@@ -2816,14 +2873,23 @@ impl OnlineMenu {
                 "JOIN ROOM"
             }
             Screen::Tournaments => {
-                if let Some(q) = self.tournament_list().iter().find(|t| t.quick && t.state == TournamentState::Open) {
-                    info.push(cut(&format!("Quick tournament: {}/{} joined.", q.entrants, q.cap)));
-                    info.push(if q.starts > 0 { "Full: checking in now.".into() } else { format!("Starts when {} join.", q.cap) });
-                }
                 let rows = self.rows();
+                // A scheduled tournament under the cursor: its own lines (the
+                // quick tournament's n/4 stays in its row); else the quick
+                // tournament's lines on top.
+                let scheduled = match rows.get(self.cursor) {
+                    Some((_, Action::OpenTournament(id))) => self.tournament(*id).filter(|t| !t.quick),
+                    _ => None,
+                };
+                if scheduled.is_none() {
+                    if let Some(q) = self.tournament_list().iter().find(|t| t.quick && t.state == TournamentState::Open) {
+                        info.push(cut(&format!("Quick tournament: {}/{} joined.", q.entrants, q.cap)));
+                        info.push(if q.starts > 0 { "Full: checking in now.".into() } else { format!("Starts when {} join.", q.cap) });
+                    }
+                }
                 match rows.get(self.cursor) {
-                    Some((_, Action::OpenTournament(id))) => {
-                        if let Some(t) = self.tournament(*id).filter(|t| !t.quick) {
+                    Some((_, Action::OpenTournament(_))) => {
+                        if let Some(t) = scheduled {
                             self.tournament_lines(&t, &mut info);
                         }
                     }
@@ -2849,12 +2915,14 @@ impl OnlineMenu {
                         if v.preview {
                             info.extend(wrap(PREVIEW_BANNER));
                         } else {
-                            info.push(format!("{} places, {} rounds.", v.size, v.rounds.len()));
-                            if let Some(c) = &v.tournament.champion {
-                                info.push(cut(&format!("Champion: {c}")));
+                            match &v.tournament.champion {
+                                Some(c) => info.push(cut(&format!("{} places. Champion: {c}", v.size))),
+                                None => info.push(format!("{} places, {} rounds.", v.size, v.rounds.len())),
                             }
-                            info.push("W/O: walkover. BYE: no opponent.".into());
+                            info.push("Bright: went through. W/O: walkover.".into());
                         }
+                        let round = self.shown_round(v);
+                        info.push(round_line(round, v.rounds.len(), v.rounds.get(round).map_or(0, Vec::len)));
                     }
                     None => info.push("Asking the server...".into()),
                 }
